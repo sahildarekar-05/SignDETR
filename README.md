@@ -16,7 +16,7 @@ Link to be added.
 
 # Labelling them 
 1. Make sure label-studio is installed `uv pip list | grep label-studio`
-2. Run the labelling tool `uv run label-studio`
+2. Run the labelling tool `uv run python -m label_studio.server` (or `uv run label-studio`)
 3. Create new project, setup 
 4. Labelling shortcuts CTRL + Enter submit, enter number per label 
 

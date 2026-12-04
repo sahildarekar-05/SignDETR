@@ -1,10 +1,21 @@
-from data import DETRData
+import os
+import sys
+from pathlib import Path
+
+# Point Tcl/Tk to the base Python installation when running inside a uv/venv on Windows
+_tcl_dir = Path(sys.base_prefix) / "tcl"
+if (_tcl_dir / "tcl8.6").is_dir() and "TCL_LIBRARY" not in os.environ:
+    os.environ["TCL_LIBRARY"] = str(_tcl_dir / "tcl8.6")
+if (_tcl_dir / "tk8.6").is_dir() and "TK_LIBRARY" not in os.environ:
+    os.environ["TK_LIBRARY"] = str(_tcl_dir / "tk8.6")
+
+from data import DETRData, denormalize_image
 from model import DETR
 import torch
 from torch import load
 from torch.utils.data import DataLoader 
 from matplotlib import pyplot as plt 
-from utils.boxes import rescale_bboxes
+from utils.boxes import rescale_bboxes, stacker
 from utils.setup import get_classes
 from utils.logger import get_logger
 from utils.rich_handlers import TestHandler, DetectionHandler
@@ -16,12 +27,13 @@ detection_handler = DetectionHandler()
 
 logger.print_banner()
 
-num_classes = 3
+CLASSES = get_classes()
+num_classes = len(CLASSES)
 test_dataset = DETRData('data/test', train=False) 
-test_dataloader = DataLoader(test_dataset, shuffle=True, batch_size=4, drop_last=True) 
+test_dataloader = DataLoader(test_dataset, shuffle=True, batch_size=4, collate_fn=stacker, drop_last=True) 
 model = DETR(num_classes=num_classes)
 model.eval()
-model.load_pretrained('pretrained/4426_model.pt')
+model.load_pretrained('pretrained/6999_model.pt')
 
 X, y = next(iter(test_dataloader))
 
@@ -34,7 +46,7 @@ inference_time = (time.time() - start_time) * 1000  # Convert to ms
 
 probabilities = result['pred_logits'].softmax(-1)[:,:,:-1] 
 max_probs, max_classes = probabilities.max(-1)
-keep_mask = max_probs > 0.95
+keep_mask = max_probs > 0.50
 batch_indices, query_indices = torch.where(keep_mask) 
 
 bboxes = rescale_bboxes(result['pred_boxes'][batch_indices, query_indices,:], (224,224))
@@ -61,7 +73,7 @@ CLASSES = get_classes()
 fig, ax = plt.subplots(2,2) 
 axs = ax.flatten()
 for idx, (img, ax) in enumerate(zip(X, axs)): 
-    ax.imshow(img.permute(1,2,0))
+    ax.imshow(denormalize_image(img))
     for batch_idx, box_class, box_prob, bbox in zip(batch_indices, classes, probas, bboxes): 
         if batch_idx == idx: 
             xmin, ymin, xmax, ymax = bbox.detach().numpy()

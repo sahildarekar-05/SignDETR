@@ -127,9 +127,24 @@ class DETR(nn.Module):
         self.model_handler.log_parameters_count(total_params, trainable_params)
         
     def load_pretrained(self, checkpoint_path: str):
-        """Load pretrained weights with logging."""
+        """Load pretrained weights with logging, skipping head layers if class count changed."""
         try:
-            self.load_state_dict(torch.load(checkpoint_path))
+            state_dict = torch.load(checkpoint_path, map_location='cpu')
+            current_state = self.state_dict()
+            mismatched = [
+                k for k, v in state_dict.items()
+                if k in current_state and v.shape != current_state[k].shape
+            ]
+            if mismatched:
+                for k in mismatched:
+                    state_dict.pop(k)
+                self.load_state_dict(state_dict, strict=False)
+                self.logger.warning(
+                    f"Loaded {checkpoint_path} with skipped mismatched layers {mismatched} "
+                    f"(expected when num_classes changes)"
+                )
+            else:
+                self.load_state_dict(state_dict)
             self.model_handler.log_model_loading(checkpoint_path, success=True)
         except Exception as e:
             self.logger.error(f"Failed to load checkpoint: {str(e)}")
@@ -137,5 +152,6 @@ class DETR(nn.Module):
 
 
 if __name__ == '__main__': 
-    model = DETR(num_classes=3)
+    from utils.setup import get_classes
+    model = DETR(num_classes=len(get_classes()))
     summary(model, (5,3,224,224))

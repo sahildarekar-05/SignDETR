@@ -14,6 +14,50 @@ from utils.rich_handlers import DataLoaderHandler
 import sys 
 
 
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
+IMAGE_SIZE = 224
+
+
+def denormalize_image(tensor: torch.Tensor) -> np.ndarray:
+    """Convert an ImageNet-normalized (C, H, W) tensor back to a [0, 1] (H, W, C) array for display."""
+    mean = torch.tensor(IMAGENET_MEAN, dtype=tensor.dtype, device=tensor.device).view(3, 1, 1)
+    std = torch.tensor(IMAGENET_STD, dtype=tensor.dtype, device=tensor.device).view(3, 1, 1)
+    img = (tensor * std + mean).clamp(0.0, 1.0)
+    return img.permute(1, 2, 0).detach().cpu().numpy()
+
+
+def _parse_yolo_annotation(line: str):
+    """Parse a YOLO bbox (5 cols) or 4-corner polygon (9 cols) line into (class_id, [cx, cy, w, h])."""
+    parts = line.strip().split()
+    if not parts:
+        return None
+    class_id = int(parts[0])
+    coords = [float(v) for v in parts[1:]]
+    if len(coords) == 4:
+        cx, cy, w, h = coords
+    elif len(coords) >= 6 and len(coords) % 2 == 0:
+        xs = coords[0::2]
+        ys = coords[1::2]
+        x_min, x_max = max(0.0, min(xs)), min(1.0, max(xs))
+        y_min, y_max = max(0.0, min(ys)), min(1.0, max(ys))
+        cx = (x_min + x_max) / 2.0
+        cy = (y_min + y_max) / 2.0
+        w = x_max - x_min
+        h = y_max - y_min
+    else:
+        raise ValueError(f"Unsupported YOLO annotation format with {len(parts)} fields: {line!r}")
+
+    # Clamp normalized box to [0, 1] and skip degenerate boxes
+    cx = float(np.clip(cx, 0.0, 1.0))
+    cy = float(np.clip(cy, 0.0, 1.0))
+    w = float(np.clip(w, 0.0, 1.0))
+    h = float(np.clip(h, 0.0, 1.0))
+    if w <= 1e-6 or h <= 1e-6:
+        return None
+    return class_id, [cx, cy, w, h]
+
+
 class DETRData(Dataset): 
     def __init__(self, path, train=True):
         super().__init__()
@@ -37,42 +81,69 @@ class DETRData(Dataset):
             "Labels Path": self.labels_path
         }
         self.data_handler.log_dataset_stats(dataset_info)
+
+        # Deterministic aspect-ratio-preserving preprocessing (used for eval and fallback)
+        self.base_transform = A.Compose(
+            [
+                A.LongestMaxSize(max_size=IMAGE_SIZE),
+                A.PadIfNeeded(min_height=IMAGE_SIZE, min_width=IMAGE_SIZE, border_mode=0, fill=0),
+                A.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+                A.ToTensorV2(),
+            ],
+            bbox_params=A.BboxParams(format='yolo', label_fields=['class_labels'], clip=True),
+        )
+
+        if self.train:
+            # Mild augmentations that preserve hand shape, proportions, and visibility
+            self.transform = A.Compose(
+                [
+                    A.LongestMaxSize(max_size=IMAGE_SIZE),
+                    A.PadIfNeeded(min_height=IMAGE_SIZE, min_width=IMAGE_SIZE, border_mode=0, fill=0),
+                    A.HorizontalFlip(p=0.5),
+                    A.Affine(
+                        scale=(0.9, 1.1),
+                        translate_percent=(-0.05, 0.05),
+                        rotate=(-10, 10),
+                        keep_ratio=True,
+                        border_mode=0,
+                        fill=0,
+                        p=0.3,
+                    ),
+                    A.ColorJitter(brightness=0.15, contrast=0.15, saturation=0.15, hue=0.05, p=0.3),
+                    A.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+                    A.ToTensorV2(),
+                ],
+                bbox_params=A.BboxParams(
+                    format='yolo',
+                    label_fields=['class_labels'],
+                    min_visibility=0.7,
+                    clip=True,
+                ),
+            )
+        else:
+            self.transform = self.base_transform
         
         # Log transforms information
         transform_list = [
-            "Resize to 500x500",
-            "Random Crop 224x224 (training only)",
-            "Final Resize to 224x224",
+            f"LongestMaxSize ({IMAGE_SIZE}) + PadIfNeeded ({IMAGE_SIZE}x{IMAGE_SIZE}) [aspect-ratio preserved]",
             "Horizontal Flip p=0.5 (training only)",
-            "Color Jitter (training only)",
+            "Mild Affine scale/shift/rotate p=0.3, min_visibility=0.7 (training only)",
+            "Mild Color Jitter (0.15/0.15/0.15/0.05) p=0.3 (training only)",
             "Normalize (ImageNet stats)",
             "Convert to Tensor"
         ]
         self.data_handler.log_transform_info(transform_list)             
 
     def safe_transform(self, image, bboxes, labels, max_attempts=50):
-        self.transform = A.Compose(
-            [   
-                A.Resize(500,500),
-                *([A.RandomCrop(width=224, height=224, p=0.33)] if self.train else []), # Example random crop
-                A.Resize(224,224),
-                *([A.HorizontalFlip(p=0.5)] if self.train else []),
-                *([A.ColorJitter(brightness=0.5, contrast=0.5, saturation=0.5, hue=0.5, p=0.5)] if self.train else []),
-                A.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-                A.ToTensorV2()
-            ], bbox_params=A.BboxParams(format='yolo', label_fields=['class_labels'])
-        )
-        
-        for attempt in range(max_attempts):
+        for _ in range(max_attempts):
             try:
                 transformed = self.transform(image=image, bboxes=bboxes, class_labels=labels)
-                # Check if we still have bboxes after transformation
                 if len(transformed['bboxes']) > 0:
                     return transformed
-            except:
+            except Exception:
                 continue
-        
-        return {'image': image, 'bboxes': bboxes, 'class_labels': labels}
+
+        return self.base_transform(image=image, bboxes=bboxes, class_labels=labels)
 
     def __len__(self): 
         return len(self.labels) 
@@ -82,17 +153,19 @@ class DETRData(Dataset):
         self.image_name = self.labels[idx].split('.')[0]
         self.image_path = os.path.join(self.images_path, f'{self.image_name}.jpg') 
         
-        img = Image.open(self.image_path)
+        img = Image.open(self.image_path).convert('RGB')
         with open(self.label_path, 'r') as f: 
             annotations = f.readlines()
         class_labels = []
         bounding_boxes = []
-        for annotation in annotations: 
-            annotation = annotation.split('\n')[:-1][0].split(' ')
-            class_labels.append(annotation[0]) 
-            bounding_boxes.append(annotation[1:])
-        class_labels = np.array(class_labels).astype(int) 
-        bounding_boxes = np.array(bounding_boxes).astype(float) 
+        for line in annotations:
+            parsed = _parse_yolo_annotation(line)
+            if parsed is not None:
+                cls_id, box = parsed
+                class_labels.append(cls_id)
+                bounding_boxes.append(box)
+        class_labels = np.array(class_labels, dtype=int) 
+        bounding_boxes = np.array(bounding_boxes, dtype=float) 
 
         augmented = self.safe_transform(image=np.array(img), bboxes=bounding_boxes, labels=class_labels)
         augmented_img_tensor = augmented['image']
@@ -113,11 +186,11 @@ if __name__ == '__main__':
     fig, ax = plt.subplots(2,2) 
     axs = ax.flatten()
     for idx, (img, annotations, ax) in enumerate(zip(X, y, axs)): 
-        ax.imshow(img.permute(1,2,0))
+        ax.imshow(denormalize_image(img))
         box_classes = annotations['labels'] 
         boxes = rescale_bboxes(annotations['boxes'], (224,224))
         for box_class, bbox in zip(box_classes, boxes): 
-            if box_class != 3: 
+            if box_class != len(CLASSES): 
                 xmin, ymin, xmax, ymax = bbox.detach().numpy()
                 print(xmin, ymin, xmax, ymax) 
                 ax.add_patch(plt.Rectangle((xmin, ymin), xmax - xmin, ymax - ymin, fill=False, color=(0.000, 0.447, 0.741), linewidth=3))
